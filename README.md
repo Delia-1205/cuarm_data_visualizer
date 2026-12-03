@@ -11,7 +11,7 @@ python3 -m http.server 8765
 
 ## 推荐用法
 
-1. 打开 `log_YYYYMMDD_HHMMSS.txt` 或 `telemetry_YYYYMMDD_HHMMSS.bin`（CTLG 二进制遥测）
+1. 选择或拖入 `log_YYYYMMDD_HHMMSS.txt`、`log_YYYYMMDD_HHMMSS.txt.gz` 或 `telemetry_YYYYMMDD_HHMMSS.bin`（CTLG 二进制遥测）。压缩日志由支持 `DecompressionStream` 的浏览器在本地流式解压。
 2. 再打开同名的 `log_YYYYMMDD_HHMMSS.structure.json`（「结构 JSON」按钮）——列名与维度会自动对齐
 3. 若没有 sidecar：TXT 在左侧填关节/夹爪数；**BIN 会从文件头自动读取 ArmSize / 关节数，无需 structure JSON**
 4. 若没有 sidecar 且为 TXT：在左侧填关节/夹爪数（例如 `6` 关节、夹爪空 → **155** 列），靠 `log_schema.json` 解析

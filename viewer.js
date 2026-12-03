@@ -543,14 +543,22 @@
     };
   }
 
-  function estimateValidRowsFromFile(file, expected) {
+  function isGzipLog(file) {
+    return /\.txt\.gz$/i.test(file.name || "");
+  }
+
+  function estimateValidRowsFromFile(file, expected, onProgress) {
+    const compressed = isGzipLog(file);
     const sampleBytes = Math.min(file.size, 512 * 1024);
-    const blob = file.slice(0, sampleBytes);
+    // A compressed prefix is not a complete gzip stream. Count rows through
+    // decompression so auto-decimation uses the log's actual row count.
+    const source = compressed ? file : file.slice(0, sampleBytes);
     let valid = 0;
     let total = 0;
     let firstLine = true;
-    return streamFileLines(blob, {
+    return streamFileLines(source, {
       yieldEvery: 5000,
+      onProgress: onProgress,
       onLine: function (line) {
         if (firstLine && /^\s*#/.test(line)) {
           firstLine = false;
@@ -562,6 +570,7 @@
         if (countLineFields(line) === expected) valid++;
       },
     }).then(function () {
+      if (compressed) return valid;
       if (!valid) return Math.max(1, Math.floor(file.size / (expected * 8 + 16)));
       const validRatio = valid / Math.max(1, total);
       const avgBytesPerLine = sampleBytes / Math.max(1, total);
@@ -662,12 +671,26 @@
         reject(new Error("浏览器不支持流式读取，请使用 Chrome / Edge"));
         return;
       }
-      const reader = file.stream().getReader();
+      const compressed = isGzipLog(file);
+      if (compressed && typeof DecompressionStream !== "function") {
+        reject(new Error("当前浏览器不支持 gzip 解压，请更新浏览器或先解压日志"));
+        return;
+      }
+      let bytesRead = 0;
+      let stream = file.stream();
+      if (compressed) {
+        stream = stream.pipeThrough(new TransformStream({
+          transform: function (chunk, controller) {
+            bytesRead += chunk.byteLength;
+            controller.enqueue(chunk);
+          },
+        })).pipeThrough(new DecompressionStream("gzip"));
+      }
+      const reader = stream.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
       let lineNum = 0;
       let linesSinceYield = 0;
-      let bytesRead = 0;
       const totalBytes = file.size || 1;
       let aborted = false;
 
@@ -706,21 +729,27 @@
         reader.read().then(function (chunk) {
           if (aborted) return;
           if (chunk.done) {
+            buffer += decoder.decode();
             if (buffer.length && lineNum < maxLines) emitLine(buffer);
             resolve(lineNum);
             return;
           }
-          bytesRead += chunk.value.byteLength;
+          if (!compressed) bytesRead += chunk.value.byteLength;
           buffer += decoder.decode(chunk.value, { stream: true });
           processPending();
           if (aborted) return;
-          if (handlers.onProgress) handlers.onProgress(bytesRead / totalBytes);
+          if (handlers.onProgress) {
+            const fraction = bytesRead / totalBytes;
+            handlers.onProgress(compressed ? Math.min(fraction, 0.99) : fraction);
+          }
           if (linesSinceYield >= yieldEvery) {
             linesSinceYield = 0;
             setTimeout(pump, 0);
           } else {
             pump();
           }
+        }, function (error) {
+          reject(compressed ? new Error("gzip 日志解压失败：" + error.message) : error);
         }).catch(reject);
       }
       pump();
@@ -886,23 +915,26 @@
 
   function parseLogTextFromFile(file, structure, parseOpts, onProgress) {
     const expected = expectedColumnCount(structure);
+    const compressed = isGzipLog(file);
 
     if (
       !hasManualParseOpts(parseOpts) &&
-      (!parseOpts.autoDecimate || file.size < AUTO_DECIMATE_ESTIMATE_BYTES)
+      (!parseOpts.autoDecimate || (!compressed && file.size < AUTO_DECIMATE_ESTIMATE_BYTES))
     ) {
       return parseLogStreamFullFile(file, structure, onProgress);
     }
 
-    return estimateValidRowsFromFile(file, expected).then(function (estimatedRows) {
+    const estimateProgress = compressed && onProgress ? (frac) => onProgress(frac * 0.25) : null;
+    const parseProgress = compressed && onProgress ? (frac) => onProgress(0.25 + frac * 0.75) : onProgress;
+    return estimateValidRowsFromFile(file, expected, estimateProgress).then(function (estimatedRows) {
       const plan = computeParsePlan(parseOpts, estimatedRows, file.size);
 
       if (!hasManualParseOpts(parseOpts) && !shouldUseSinglePass(parseOpts, estimatedRows)) {
-        return parseLogStreamFullFile(file, structure, onProgress);
+        return parseLogStreamFullFile(file, structure, parseProgress);
       }
 
       if (shouldUseSinglePass(parseOpts, estimatedRows)) {
-        if (plan.autoDecimateApplied && onProgress) onProgress(0.02);
+        if (plan.autoDecimateApplied && parseProgress) parseProgress(0.02);
         return parseLogStreamSinglePass(
           function (handleLine, prog) {
             return streamFileLines(file, {
@@ -912,7 +944,7 @@
           },
           structure,
           plan,
-          onProgress
+          parseProgress
         );
       }
 
@@ -938,7 +970,7 @@
           }
         },
         onProgress: function (frac) {
-          if (onProgress) onProgress(frac * 0.4);
+          if (parseProgress) parseProgress(frac * 0.4);
         },
       }).then(function () {
         if (rowCount === 0) {
@@ -964,7 +996,7 @@
             if (parseLineToColumns(line, expected, columns, row)) row++;
           },
           onProgress: function (frac) {
-            if (onProgress) onProgress(0.4 + frac * 0.6);
+            if (parseProgress) parseProgress(0.4 + frac * 0.6);
           },
         }).then(function () {
           if (row !== rowCount) {
@@ -1674,7 +1706,7 @@
 
   function loadDataFile(f) {
     if (!f) return;
-    fileName = f.name.replace(/\.[^.]+$/, "") || "chart";
+    fileName = f.name.replace(/(?:\.txt\.gz|\.[^.]+)$/i, "") || "chart";
     const isBin = /\.bin$/i.test(f.name);
     if (isBin) {
       const r = new FileReader();
@@ -1799,10 +1831,10 @@
     const name = f.name.toLowerCase();
     if (name.endsWith(".json")) {
       loadJsonFile(f);
-    } else if (name.endsWith(".txt") || name.endsWith(".bin")) {
+    } else if (name.endsWith(".txt") || name.endsWith(".bin") || isGzipLog(f)) {
       loadDataFile(f);
     } else {
-      setErr("不支持的文件类型，请拖入 .txt / .bin / .json");
+      setErr("不支持的文件类型，请拖入 .txt / .txt.gz / .bin / .json");
     }
   });
 
